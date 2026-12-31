@@ -26,7 +26,8 @@ if "%errorlevel%"=="1" goto :error
 if "%errorlevel%"=="3" set "WAS_RUNNING=1"
 
 echo [3/6] Installing build dependencies...
-"%PYTHON_EXE%" -m pip install -r requirements.txt PyInstaller
+rem Python 3.14.10 부터 Tcl/Tk 9 라 6.21 이하로 빌드하면 _tcl_data 가 빠져 exe 가 시작하지 못한다
+"%PYTHON_EXE%" -m pip install -r requirements.txt "PyInstaller>=6.22.3"
 if errorlevel 1 goto :error
 
 echo [4/6] Building AutoExec.exe...
