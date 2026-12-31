@@ -13,6 +13,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 import winreg
 from ctypes import wintypes
 from pathlib import Path
@@ -229,7 +230,8 @@ def run_powershell(command: str) -> tuple[bool, str]:
     try:
         result = subprocess.run(
             ["powershell", "-ExecutionPolicy", "Bypass", "-Command", command],
-            capture_output=True, text=True, encoding="utf-8", errors="replace"
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=subprocess.CREATE_NO_WINDOW,
         )
         output = result.stdout + result.stderr
         return result.returncode == 0, output.strip()
@@ -304,6 +306,143 @@ def set_process_creation_audit(enable: bool, log: Callable[[str], None]) -> bool
     success = ok_pol and ok_reg  # 전체 성공 여부
     log(f"[프로세스감사] {label} {'성공' if success else '일부 실패'}")
     return success
+
+
+# ===== Windows Defender 검사 켜기/끄기 =====
+
+# 실시간 검사를 재부팅 후에도 꺼 두는 정책 값 (1=끔, 켤 때는 값 삭제)
+DEFENDER_POLICY_KEY = r"SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection"
+DEFENDER_POLICY_NAMES: list[str] = [
+    "DisableRealtimeMonitoring",
+    "DisableBehaviorMonitoring",
+    "DisableIOAVProtection",
+    "DisableOnAccessProtection",
+    "DisableScanOnRealtimeEnable",
+]
+DEFENDER_TASK_ARGS = (
+    r"-TaskPath '\Microsoft\Windows\Windows Defender\' -TaskName 'Windows Defender Scheduled Scan'"
+)
+DEFENDER_SETTINGS_URI = "windowsdefender://threatsettings"
+DEFENDER_VERIFY_TRIES = 5  # 설정 반영 확인 횟수
+DEFENDER_VERIFY_INTERVAL = 3  # 확인 간격(초)
+
+
+def _run_defender_script(body: str) -> tuple[bool, str]:
+    """Defender cmdlet 실행. 오류 문구가 깨지지 않게 출력을 UTF-8 로 맞추고 첫 오류에서 중단한다."""
+    return run_powershell(
+        "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; "
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + body
+    )
+
+
+def get_defender_state() -> tuple[dict[str, Any] | None, str]:
+    """Defender 현재 상태를 (상태 dict, 오류 문구)로 반환. 조회 실패면 dict 는 None."""
+    ok, out = _run_defender_script(
+        "$s=Get-MpComputerStatus; [pscustomobject]@{"
+        "tamper=$s.IsTamperProtected; realtime=$s.RealTimeProtectionEnabled; "
+        "behavior=$s.BehaviorMonitorEnabled; ioav=$s.IoavProtectionEnabled; "
+        "onaccess=$s.OnAccessProtectionEnabled; "
+        f"task=((Get-ScheduledTask {DEFENDER_TASK_ARGS}).State -ne 'Disabled')"
+        "} | ConvertTo-Json -Compress"
+    )
+    if not ok:
+        return None, out
+    try:
+        return json.loads(out.splitlines()[-1]), ""
+    except (IndexError, json.JSONDecodeError):
+        return None, out or "출력 없음"
+
+
+def _write_defender_policy(disable: bool) -> str:
+    """실시간 검사 끄기 정책 값을 쓰거나 지운다. 성공이면 빈 문자열, 실패면 사유."""
+    try:
+        if disable:
+            with winreg.CreateKey(winreg.HKEY_LOCAL_MACHINE, DEFENDER_POLICY_KEY) as key:
+                for name in DEFENDER_POLICY_NAMES:
+                    winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, 1)
+            return ""
+        try:
+            key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, DEFENDER_POLICY_KEY, 0, winreg.KEY_SET_VALUE)
+        except FileNotFoundError:
+            return ""
+        with key:
+            for name in DEFENDER_POLICY_NAMES:
+                try:
+                    winreg.DeleteValue(key, name)
+                except FileNotFoundError:
+                    pass
+        return ""
+    except PermissionError:
+        return "관리자 권한 필요"
+    except OSError as e:
+        return str(e)
+
+
+def set_defender_scan(enable: bool, log: Callable[[str], None]) -> bool:
+    """Windows Defender 실시간 검사와 예약 검사를 켜거나 끈다 (관리자 권한 필요).
+
+    MsMpEng.exe 프로세스는 끈 뒤에도 남지만 검사를 하지 않아 CPU 를 거의 쓰지 않는다.
+    변조 방지가 켜져 있으면 Windows 가 끄기 요청을 무시하고, 이 잠금은 사용자만 풀 수 있다.
+    그때는 설정 화면을 열어 안내하고 아무것도 바꾸지 않는다.
+
+    Returns:
+        적용 후 다시 조회한 실제 상태가 요청과 같으면 True.
+    """
+    tag = "[Defender]"
+    label = "켜기" if enable else "끄기"
+    log(f"{tag} {label} 시작")
+
+    state, err = get_defender_state()
+    if state is None:
+        log(f"{tag} 상태 조회 실패: {err[:200]}")
+        return False
+    if not enable and state["tamper"]:
+        log(f"{tag} '변조 방지'가 켜져 있어 끌 수 없습니다. 열린 화면에서 변조 방지를 끈 뒤 다시 실행하세요.")
+        try:
+            os.startfile(DEFENDER_SETTINGS_URI)
+        except OSError as e:
+            log(f"{tag} 설정 화면 열기 실패: {e}")
+        return False
+
+    # 정책이 남아 있으면 Set-MpPreference 로 켜도 무시되므로 정책을 먼저 처리한다
+    err = _write_defender_policy(disable=not enable)
+    if err:
+        log(f"{tag} 정책 레지스트리 실패: {err}")
+        return False
+
+    flag = "$false" if enable else "$true"
+    ok, out = _run_defender_script(
+        f"Set-MpPreference -DisableRealtimeMonitoring {flag} -DisableBehaviorMonitoring {flag} "
+        f"-DisableIOAVProtection {flag} -DisableScriptScanning {flag}"
+    )
+    if not ok:
+        log(f"{tag} 검사 설정 실패: {out[:200]}")
+    verb = "Enable" if enable else "Disable"
+    ok, out = _run_defender_script(f"{verb}-ScheduledTask {DEFENDER_TASK_ARGS} | Out-Null")
+    if not ok:
+        log(f"{tag} 예약 검사 {label} 실패: {out[:200]}")
+
+    # 성공 여부는 명령 종료코드가 아니라 다시 조회한 실제 상태로 판정한다
+    checks = {"realtime": "실시간 검사", "behavior": "동작 감시", "ioav": "다운로드 검사",
+              "onaccess": "파일 접근 검사", "task": "예약 검사"}
+    mismatch = list(checks.values())
+    for _ in range(DEFENDER_VERIFY_TRIES):
+        time.sleep(DEFENDER_VERIFY_INTERVAL)
+        state, err = get_defender_state()
+        if state is None:
+            continue
+        mismatch = [text for name, text in checks.items() if bool(state[name]) != enable]
+        if not mismatch:
+            break
+    if mismatch:
+        reason = f" (상태 조회 실패: {err[:200]})" if state is None else ""
+        log(f"{tag} {label} 실패 — 반영되지 않음: {', '.join(mismatch)}{reason}")
+        return False
+
+    log(f"{tag} {label} 완료 — 실제 상태 확인됨")
+    if enable and state is not None and not state["tamper"]:
+        log(f"{tag} 변조 방지는 꺼진 상태입니다. 필요하면 Windows 보안 화면에서 직접 켜세요.")
+    return True
 
 
 def load_command_items() -> list[dict]:

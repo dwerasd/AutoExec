@@ -3123,6 +3123,11 @@ class AutoExecApp:
         menu_audit.add_command(label="끄기",
                                command=lambda: self._menu_process_audit(False))
         menu_backup.add_cascade(label="프로세스 생성 감사", menu=menu_audit)
+        # Windows Defender(MsMpEng.exe) 검사 켜기/끄기 서브메뉴
+        menu_defender = tk.Menu(menu_backup, tearoff=0)
+        menu_defender.add_command(label="켜기", command=lambda: self._menu_defender_scan(True))
+        menu_defender.add_command(label="끄기...", command=lambda: self._menu_defender_scan(False))
+        menu_backup.add_cascade(label="Windows Defender 검사", menu=menu_defender)
         menubar.add_cascade(label="관리", menu=menu_backup)
 
         self.root.config(menu=menubar)
@@ -3145,6 +3150,19 @@ class AutoExecApp:
         """프로세스 생성 감사(4688) 켜기/끄기 (관리자 권한 필요, 상태 확인 없이 적용)."""
         def _worker():
             win11_setup.set_process_creation_audit(enable, self.log)
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _menu_defender_scan(self, enable: bool):
+        """Windows Defender 실시간·예약 검사 켜기/끄기 (관리자 권한 필요)."""
+        if not enable and not messagebox.askyesno(
+            "Windows Defender 검사 끄기",
+            "끄면 악성코드를 실시간으로 막지 못합니다.\n계속하시겠습니까?",
+            parent=self.root,
+        ):
+            return
+
+        def _worker():
+            win11_setup.set_defender_scan(enable, self.log)
         threading.Thread(target=_worker, daemon=True).start()
 
     def _menu_backup_paths(self):
