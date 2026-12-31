@@ -918,6 +918,26 @@ def _get_process_cmdline(pid):
         kernel32.CloseHandle(h)
 
 
+def _split_cmdline(cmdline):
+    """Windows 커맨드라인 문자열을 인자 목록으로 분해 (subprocess.list2cmdline 의 역변환)"""
+    if not cmdline:  # 빈 문자열이면 API 가 자기 자신의 exe 경로를 돌려준다
+        return []
+    to_argv = ctypes.windll.shell32.CommandLineToArgvW
+    to_argv.argtypes = [ctypes.wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    to_argv.restype = ctypes.POINTER(ctypes.wintypes.LPWSTR)
+    local_free = ctypes.windll.kernel32.LocalFree
+    local_free.argtypes = [ctypes.c_void_p]
+    local_free.restype = ctypes.c_void_p
+    count = ctypes.c_int()
+    argv = to_argv(cmdline, ctypes.byref(count))
+    if not argv:
+        return []
+    try:
+        return [argv[i] for i in range(count.value)]
+    finally:
+        local_free(argv)
+
+
 def _snapshot_pids_by_exe():
     """CreateToolhelp32Snapshot으로 전체 프로세스를 1회 열거해 {exe명(소문자): PID set} 반환.
     tasklist 서브프로세스(호출당 ~0.8초)의 Win32 API 대체 (수 ms)."""
@@ -4112,6 +4132,29 @@ class AutoExecApp:
             pass
         return pids
 
+    @staticmethod
+    def _is_script_running(executable, arguments):
+        """같은 경로·같은 인자의 Python 스크립트가 실행중이면 True.
+
+        AutoExec 재시작 전에 띄운 프로세스는 _running_tasks 에 없어 프로세스 목록으로 확인한다.
+        .py/.pyw 가 아니거나 커맨드라인을 읽을 수 없으면 False (호출부는 그대로 실행한다).
+        상대 경로나 python 옵션(-u 등)을 붙여 손으로 띄운 것은 알아보지 못한다.
+        """
+        import shlex
+        if not executable.lower().endswith((".py", ".pyw")):
+            return False
+        script = os.path.normcase(os.path.normpath(executable))
+        try:
+            args = shlex.split(arguments or "")
+        except ValueError:
+            return False
+        pid_map = _snapshot_pids_by_exe()
+        for pid in pid_map.get("pythonw.exe", set()) | pid_map.get("python.exe", set()):
+            argv = _split_cmdline(_get_process_cmdline(pid))
+            if len(argv) > 1 and os.path.normcase(os.path.normpath(argv[1])) == script and argv[2:] == args:
+                return True
+        return False
+
     def _find_windows_by_exe(self, exe_name_lower):
         """특정 프로세스명의 창 핸들 목록 반환 (.py/.pyw는 커맨드라인으로 매칭)"""
         hwnds = []
@@ -4544,6 +4587,9 @@ class AutoExecApp:
 
                 now_dt_str = now.strftime("%Y-%m-%d %H:%M:%S")
                 task["last_run"] = now_dt_str
+                # 상주 스크립트를 반복 등록해 되살리는 용도: 떠 있으면 로그 없이 넘어간다
+                if self._is_script_running(task["executable"], task.get("arguments", "")):
+                    continue
                 self._execute_task(task, now_dt_str)
 
     def _execute_task(self, task, today_str, allow_duplicate=False):
