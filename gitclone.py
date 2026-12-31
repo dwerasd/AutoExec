@@ -28,7 +28,9 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).parent
 ENV_FILE = SCRIPT_DIR / ".env"
 DATA_DIR = SCRIPT_DIR / "data"
-REPOS_FILE = DATA_DIR / "repos.json"
+# 구독 목록은 스케줄러("깃허브 업데이트" = git-auto\gitsync_bg.pyw)가 읽는 파일 하나로 통일한다.
+# 이 파일에 등록되지 않은 저장소는 클론만 되고 영구히 갱신되지 않는다(2026-11-13 동결 사고).
+REPOS_FILE = Path(r"E:\Sources\git-auto\data\repos.json")
 
 
 def load_config() -> dict:
